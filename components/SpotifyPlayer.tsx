@@ -88,20 +88,33 @@ export default function SpotifyPlayer({ tracks }: { tracks: Track[] }) {
   useEffect(() => {
     if (resume.current) audio.current?.play().catch(() => {});
   }, [i]);
+  const reset = () => { setProgress(0); setTime(0); setDur(30); };
   const next = () => {
     resume.current = playing || !!audio.current?.ended;
-    setProgress(0);
+    reset();
     setI((n) => (n + 1) % tracks.length);
+  };
+  // A broken preview skips ahead, but stop once every track has failed instead of looping forever.
+  const fails = useRef(0);
+  const onError = () => {
+    if (++fails.current >= tracks.length) { resume.current = false; return; }
+    next();
   };
   // Previous restarts the song if we're more than 3s in, like every other player.
   const prev = () => {
     const a = audio.current;
     if (a && a.currentTime > 3) { a.currentTime = 0; return; }
     resume.current = playing;
-    setProgress(0);
+    reset();
     setI((n) => (n - 1 + tracks.length) % tracks.length);
   };
   const [dur, setDur] = useState(30);
+  // While dragging, only move the bar; the audio jumps once on release (seeking every pointermove stutters).
+  const dragging = useRef(false);
+  const fracFrom = (e: React.PointerEvent<HTMLDivElement>) => {
+    const r = e.currentTarget.getBoundingClientRect();
+    return Math.min(1, Math.max(0, (e.clientX - r.left) / r.width));
+  };
   const seekTo = (frac: number) => {
     const a = audio.current;
     if (!a) return;
@@ -109,18 +122,14 @@ export default function SpotifyPlayer({ tracks }: { tracks: Track[] }) {
     a.currentTime = f * (a.duration || 30);
     setProgress(f);
   };
-  const seekFrom = (e: React.PointerEvent<HTMLDivElement>) => {
-    const r = e.currentTarget.getBoundingClientRect();
-    seekTo((e.clientX - r.left) / r.width);
-  };
 
   // Lock screen / headphone / media-key controls.
   const ctl = useRef({ toggle: () => {}, next: () => {}, prev: () => {} });
   useEffect(() => {
     if (!("mediaSession" in navigator)) return;
     const ms = navigator.mediaSession;
-    ms.setActionHandler("play", () => ctl.current.toggle());
-    ms.setActionHandler("pause", () => ctl.current.toggle());
+    ms.setActionHandler("play", () => { if (audio.current?.paused) ctl.current.toggle(); });
+    ms.setActionHandler("pause", () => { if (!audio.current?.paused) ctl.current.toggle(); });
     ms.setActionHandler("nexttrack", () => ctl.current.next());
     ms.setActionHandler("previoustrack", () => ctl.current.prev());
     return () => (["play", "pause", "nexttrack", "previoustrack"] as const).forEach((a) => ms.setActionHandler(a, null));
@@ -157,12 +166,15 @@ export default function SpotifyPlayer({ tracks }: { tracks: Track[] }) {
             // once routed through Web Audio, a suspended context means silent playback
             graph.current?.ctx.resume().catch(() => {});
             pulse.playing = true; setPlaying(true);
+            if ("mediaSession" in navigator) navigator.mediaSession.playbackState = "playing";
           }}
-          onPause={() => { pulse.playing = false; setPlaying(false); }}
+          onPause={() => { pulse.playing = false; setPlaying(false); if ("mediaSession" in navigator) navigator.mediaSession.playbackState = "paused"; }}
+          onPlaying={() => { fails.current = 0; }}
           onEnded={next}
-          onError={next}
+          onError={onError}
           onLoadedMetadata={(e) => setDur(e.currentTarget.duration || 30)}
           onTimeUpdate={(e) => {
+            if (dragging.current) return;
             setTime(e.currentTarget.currentTime);
             setProgress(e.currentTarget.currentTime / (e.currentTarget.duration || 30));
           }}
@@ -208,8 +220,17 @@ export default function SpotifyPlayer({ tracks }: { tracks: Track[] }) {
           aria-valuemax={Math.round(dur)}
           aria-valuenow={Math.round(time)}
           aria-valuetext={`${fmt(time)} of ${fmt(dur)}`}
-          onPointerDown={(e) => { e.currentTarget.setPointerCapture(e.pointerId); seekFrom(e); }}
-          onPointerMove={(e) => { if (e.currentTarget.hasPointerCapture(e.pointerId)) seekFrom(e); }}
+          onPointerDown={(e) => {
+            e.currentTarget.setPointerCapture(e.pointerId);
+            dragging.current = true;
+            const f = fracFrom(e); setProgress(f); setTime(f * dur);
+          }}
+          onPointerMove={(e) => {
+            if (!dragging.current) return;
+            const f = fracFrom(e); setProgress(f); setTime(f * dur);
+          }}
+          onPointerUp={(e) => { if (!dragging.current) return; dragging.current = false; seekTo(fracFrom(e)); }}
+          onPointerCancel={() => { dragging.current = false; }}
           onKeyDown={(e) => {
             const step = e.key === "ArrowRight" ? 5 : e.key === "ArrowLeft" ? -5 : 0;
             if (!step) return;
